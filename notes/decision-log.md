@@ -80,3 +80,13 @@
 - 问题二（打开面板容器仍被拉起）归因：后台保活守护确已关闭——`keepalive.sh` `AUTO_START=false`、launchd 无保活任务、plist 已归档；悬浮球只探活不 `docker start`。残留自动拉起来自 Docker 重启策略实测 `unless-stopped`：非手动 stop 的退出会被 daemon 自动重启，Docker Desktop 开机也按策略拉起。
 - 口径决策：本轮用户选择**保留 `unless-stopped`**（崩溃/退出后自动自愈重启），未改策略。注意这与 `01-container-keepalive.md` 第 9 行"重启策略为 no"的既有口径存在漂移，文档待对齐；若日后要"手动停止后保持停止、开机不自启"，执行 `docker update --restart=no dsh-linux`。
 - 遗留：历史一条 failed 任务 lastError 为"缺少启动令牌 DSH_WEB_TOKEN（web runtime 未就绪）"，属当时执行时序问题，与本次入口缺失无关；`dsh-integrated-hub` 仍为历史已知缺包未激活。
+
+## 2026-12-05 20:05 · 路由器模态自动分池 + our-free-model catalog 并入 FreeLLMAPI 统一路由池
+
+- 链路：DSH → smart-router（宿主 31416）→ FreeLLMAPI（127.0.0.1:31415）。本轮在路由器层做两件事：多模态自动选模型、把 DSH 插件 `our-free-model` 提供的模型并入统一路由池，凭据统一走 FREE_API_KEY 经 31415 上游。
+- 模态分池（smart-router.js）：`detectModalities` 扫描 messages 的 image/audio/video part；带多模态输入时先按 `supportsVision` 分池——判定优先级为 catalog 显式标注 > 本地 model-caps.json > id 正则（vl/vision/omni/image）。视觉候选非空则只排视觉池；视觉池为空时 `degradeMultimodal` 把非文本 part 降级为文本占位（保留已有 caption/transcript/text，路由器本身不做 OCR/ASR/抽帧），退回纯文本池。带模态请求绕开纯文本 `PIN_AUTO`（nemotron-3-ultra-550b）钉选。决策日志事件：`modality_route` / `modality_degrade`，`prepared` 记录 `modality` 与 `degraded`。
+- catalog 并入：our-free-model 的 kiloRows 共 14 条；实测上游 31415 已把 kilo 通道模型以 `kilo-` 前缀重新收录，但不带模态与上下文窗口标注（多数 ctx 为空）。归一化匹配有噪声，映射表手工锁定 8 条 `catalog id → 上游 kilo- id`；其余 6 条上游无对应实体，经 FreeLLMAPI 无法调用，排除出池。映射/能力快照落在 `~/.dsh/mac-sidecar/our-free-catalog.json`（含 vision/ctx/name/channel）。
+- 路由器回填与暴露：启动读 catalog 快照，把 vision/ctx 回填到对应上游实体（上游 ctx 缺失时用 catalog 兜底）；`GET /v1/models` 透传时注入 8 条别名条目（`owned_by=our-free-model`、`router_alias` 指向上游真实 id、available 跟随上游目标）。请求写 catalog 别名时路由器在转发前映射回上游 id。
+- 实测：纯文本 auto 200（PIN_AUTO 钉 ultra，modality 全 false、未降级）；别名 `kilo-auto/free` 端到端 200，回显 `kilo-auto/free`；带图请求进入视觉池（visionPool=7 / textPool=19）；降级函数离线单测通过（图片/音频占位正确、caption/transcript 保留）。其余 kilo 视觉/大模型当时返回 502/429，属免费通道抖动，由路由器现有健康度打分 + 502 换模型 + 429 冷却重试兜底。
+- 改动文件：宿主 `~/Doubao/chats/2026-11-06/new-chat-3/dsh-container/mac-sidecar/smart-router.js`（备份 `.bak-catalog-*` / `.bak-modal-*`）；新增 `~/.dsh/mac-sidecar/our-free-catalog.json`。路由器由 launchd `com.burkerly.dsh-llm-router.plist` KeepAlive 守护，改后杀进程自动加载新代码。
+- 遗留：① 6 条上游无实体的 catalog 模型（tinsel-alpha / flint-v1.1 / toolcall / ernie-5.5-flash / lfm3-1.7b / particle-1）未接入；② 视觉模型端到端真实发图识别需等免费通道恢复后复核；③ catalog 快照为静态生成，上游 kilo- 清单或 catalog 变化后需重新生成 `our-free-catalog.json`；④ 上游 /v1/models 本身不带模态字段，视觉能力仍依赖本地 catalog/model-caps 标注回填。
