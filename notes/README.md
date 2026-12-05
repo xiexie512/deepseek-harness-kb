@@ -5,6 +5,7 @@
 ## 目录
 
 - [setup.md](setup.md)：本机环境速查（版本、目录、凭据位置）
+- [01-container-keepalive.md](01-container-keepalive.md)：DSH 容器保活与会话恢复机制（启停判定、脚本位置、命令）
 - [templates/issue-note.md](templates/issue-note.md)：踩坑记录模板
 
 ## 约定
