@@ -46,3 +46,37 @@
 - 部署要点：/opt/local-plugins 是镜像内拷贝而非 bind mount，改完必须 docker cp 进容器再 restart
 - 实测：右侧栏出现自带 bash 与 文件 两个页签；Git 页签读到 master / 7d124d2 / 干净
 - 坑：容器重启后到 401 需要 40–60 秒，早测会误判 502
+
+## 2026-12-05 18:30 · 面板定时任务功能（dsh-scheduler + dsh-task-scheduler）
+
+- 架构（不改 dsh 本体）：调度器是 Mac 宿主独立常驻守护，launchd KeepAlive，端口 8802；容器内只挂一个面板插件 `dsh-task-scheduler`，前端表单 + 会话下拉走容器内 RPC，任务 CRUD/试跑透传到宿主调度器。
+- 调度行为：触发方式=定点时刻 / 相对延迟；到点前 `advanceMinutes`（默认 3）分钟 `docker start` 提前拉起；到点后按 `pollIntervalSec`（默认 30s）轮询后端就绪（200/303/401 算在线），就绪后经容器内现成桥 `/root/.dsh/dsh-quick-chat.mjs send <sid> <text>` 发提示词；30 分钟未就绪标 failed。本轮仅单次执行，`repeat` 字段预留 daily/weekly 未实现。
+- 数据与鉴权：任务持久化 `~/.dsh/scheduler/tasks.json`，token `~/.dsh/scheduler/token`（API 头 `x-dsh-token`）；容器 env 注入 `DSH_SCHEDULER_URL=http://host.docker.internal:8802`、`DSH_SCHEDULER_TOKEN`。
+- 宿主源码：`~/Doubao/chats/2026-11-06/new-chat-3/dsh-container/scheduler/`（server.js / store.js / docker-bridge.js）；插件源码同目录 `plugins/local-plugins/dsh-task-scheduler/`。
+- 已修致命坑：`@dely0/dsh-personal-workbench` 的 `lib/api/gamehubRoute.js` `ensureStandalone()` 用 `spawn('/usr/local/bin/dsh-workbench-start')` 但只包了同步 try/catch、没监听子进程 `error` 事件；镜像里该启动器不存在，ENOENT 经异步 error 事件抛成 uncaught exception，dsh 主进程 fatal、容器 restarting 循环。修法：`const _wb=spawn(...); _wb.on('error',()=>{}); _wb.unref();`。
+- 遗留（未根治）：`/opt/local-plugins` 是镜像内可写层，`docker compose up -d`（recreate）会清掉后加的 link 插件源码（bili-watch / craft-anything / eac-plugin-suite / process-monitor / task-scheduler / preflight-context），node_modules 软链留在持久卷里指向空目录导致 bundle 解析失败。根治方向：compose 把这几个后加插件子目录 bind mount 到 Mac 归档 `plugins/local-plugins/`；基础插件在镜像层 recreate 不丢。
+- 面板访问必须走 HTTPS：宿主 `https://127.0.0.1:3000`（h2 自签证书转发容器 3001→3000），用 http 会 ERR_EMPTY_RESPONSE。
+- 前端卡片落点：侧边栏「插件」→ 找到 dsh-task-scheduler →「查看」进入插件详情，配置卡片在详情页内（slot `plugins.bundle.config` / `plugins.row.config`，与 process-monitor 同范式）。
+
+## 2026-12-05 19:05 · 多模态输入输出补齐（看图 / 生图 / 音频输入）
+
+- 背景：free provider 原只列纯文本模型；输出侧本地 SD1.5 后端未常驻，容器内也没有文生视频 / TTS 插件。
+- 输入·图片：free provider 追加 3 个视觉模型，`input: [text, image]`：`nemotron-3.5-super-vl`、`doubao-seed-1-6-vision-250815`、`internvl3.5-latest`；带图 chat/completions 实测 200，能正确识别图中物体与颜色。注意网关可能把响应 `model` 字段改写成聚合模型名，以图理解成功（prompt_tokens 含图、描述准确）为准。
+- 输出·图片：`dsh-image-gen` 走 openai-compat 双通道——`free-seedream`（freellmapi 中转，模型固定 `auto`；指定具体 seedream id 会 400）+ `local-sd15` 备选；凭据 ref 复用 FREE_API_KEY。`/images/generations` 实测 200 返回 b64_json。
+- 输入·音频：语音走本地 SenseVoice ONNX 转文字（对话模型本身不收音频模态）。bundle 为 `@deepseek-ai/dsh-experimental-voice-input-bundle`，四个子条目短 id：`speech-to-text` / `speech-to-text-sensevoice` / `api-speech-to-text` / `ui-voice-input`；bundle 自带 config（`defaultProvider: sensevoice-local`、`dataRoot`）。
+  - 坑 1：profile patch 必须用 bundle 短 id 覆盖；用完整包名 id 会与 bundle 重复注册 `speechToText` 服务。
+  - 坑 2：`speech-to-text` 缺必填 `defaultProvider` 会 `ValidationError: invalid config`，插件不激活。
+  - 原生 `sherpa-onnx-linux-arm64` addon 已装可加载；INT8 权重约 239MB，首次准备时从 HF / hf-mirror 下载并校验 SHA-256，缓存完好后重启不重下。
+- 输入·视频理解：`dsh-video-lens`（抽帧 + VLM + 可选 ASR 转写）已在列；`dsh-ffmpeg` 做本地裁切 / 转码 / 抽帧等处理。
+- 遗留（本轮未做）：文生视频（seedance 系列）与语音合成 / TTS 在容器内无对应 DSH 插件，freellmapi 虽有 ready 模型但缺专属接入；本地 SD1.5 后端 8000 端口未常驻，仅作备选通道。
+- 配置落点：容器 `/root/.dsh/profiles/web/cordis.patch.yml`（改前备份 `.bak-multimodal-*` / `.bak-voice*`）；凭据 `/root/.dsh/.credentials.yaml`（新增 image-gen free-seedream ref）。
+
+## 2026-12-05 19:30 · 定时任务入口缺失排查修复 + 面板自动拉起容器归因
+
+- 问题一（面板看不到定时任务）根因：DSH 启动只激活 `package.json` 里 `dsh.profile.bundles` 列出的 bundle；该清单被精简到只剩 6 个官方 bundle，17 个 link 本地插件里 16 个被移出（task-scheduler / process-monitor / bili-watch / kb-panel 等）。后端不 `apply`、面板路由实测 404；前端插件列表仍按 dependencies 元数据显示卡片，但挂不出操作界面。Node 模块解析、软链、package.json 元数据均正常，排除这些。
+- 修复一：把 dependencies 中所有 `link:` 包名全量补回 `dsh.profile.bundles`（6→22），`/root/.dsh/profiles/web/package.json` 与 `/root/.dsh/dsh-plugin-control-clean.json` 两份同步；改前备份 `.bak-bundles-*`。`dsh-preflight-context` 源码在可写层丢失（软链指向空目录），从 Mac 归档 `plugins/local-plugins/dsh-preflight-context/` `docker cp` 回 `/opt/local-plugins/`。
+- 问题一次生坑（403 空态）：两个本地面板插件 `panel.js` 的 `allowed()` 做 Origin 协议/端口全等比对；外部面板经 h2 代理是 `https://127.0.0.1:3000`，后端 webServer 自报 origin 为 http，代理改写后被误判跨站返回 403，前端拉不到 tasks/sessions 显示空态。修法：remoteAddress 为 loopback 且 Host 为 loopback 即放行（回环本身无跨站风险），不再强制 Origin 协议/端口全等；`dsh-task-scheduler` 与 `dsh-process-monitor` 的 `panel.js` 同步改，Mac 归档与容器内一致（备份 `.bak-origin-*`）。
+- 修复后实测：两插件 `apply` 成功、面板路由带浏览器 Origin 头均 200；详情页定时任务卡片、新建任务按钮、历史任务（状态/试跑/删除）正常显示。宿主调度器 8802 监听正常、容器内可达，401 为 token 校验非超时。
+- 问题二（打开面板容器仍被拉起）归因：后台保活守护确已关闭——`keepalive.sh` `AUTO_START=false`、launchd 无保活任务、plist 已归档；悬浮球只探活不 `docker start`。残留自动拉起来自 Docker 重启策略实测 `unless-stopped`：非手动 stop 的退出会被 daemon 自动重启，Docker Desktop 开机也按策略拉起。
+- 口径决策：本轮用户选择**保留 `unless-stopped`**（崩溃/退出后自动自愈重启），未改策略。注意这与 `01-container-keepalive.md` 第 9 行"重启策略为 no"的既有口径存在漂移，文档待对齐；若日后要"手动停止后保持停止、开机不自启"，执行 `docker update --restart=no dsh-linux`。
+- 遗留：历史一条 failed 任务 lastError 为"缺少启动令牌 DSH_WEB_TOKEN（web runtime 未就绪）"，属当时执行时序问题，与本次入口缺失无关；`dsh-integrated-hub` 仍为历史已知缺包未激活。
