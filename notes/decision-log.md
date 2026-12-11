@@ -47,7 +47,6 @@
 - 实测：右侧栏出现自带 bash 与 文件 两个页签；Git 页签读到 master / 7d124d2 / 干净
 - 坑：容器重启后到 401 需要 40–60 秒，早测会误判 502
 
-<<<<<<< HEAD
 ## 2026-12-05 18:30 · 面板定时任务功能（dsh-scheduler + dsh-task-scheduler）
 
 - 架构（不改 dsh 本体）：调度器是 Mac 宿主独立常驻守护，launchd KeepAlive，端口 8802；容器内只挂一个面板插件 `dsh-task-scheduler`，前端表单 + 会话下拉走容器内 RPC，任务 CRUD/试跑透传到宿主调度器。
@@ -91,7 +90,6 @@
 - 实测：纯文本 auto 200（PIN_AUTO 钉 ultra，modality 全 false、未降级）；别名 `kilo-auto/free` 端到端 200，回显 `kilo-auto/free`；带图请求进入视觉池（visionPool=7 / textPool=19）；降级函数离线单测通过（图片/音频占位正确、caption/transcript 保留）。其余 kilo 视觉/大模型当时返回 502/429，属免费通道抖动，由路由器现有健康度打分 + 502 换模型 + 429 冷却重试兜底。
 - 改动文件：宿主 `~/Doubao/chats/2026-11-06/new-chat-3/dsh-container/mac-sidecar/smart-router.js`（备份 `.bak-catalog-*` / `.bak-modal-*`）；新增 `~/.dsh/mac-sidecar/our-free-catalog.json`。路由器由 launchd `com.burkerly.dsh-llm-router.plist` KeepAlive 守护，改后杀进程自动加载新代码。
 - 遗留：① 6 条上游无实体的 catalog 模型（tinsel-alpha / flint-v1.1 / toolcall / ernie-5.5-flash / lfm3-1.7b / particle-1）未接入；② 视觉模型端到端真实发图识别需等免费通道恢复后复核；③ catalog 快照为静态生成，上游 kilo- 清单或 catalog 变化后需重新生成 `our-free-catalog.json`；④ 上游 /v1/models 本身不带模态字段，视觉能力仍依赖本地 catalog/model-caps 标注回填。
-=======
 ## 2026-11-10 18:39 · DCC 连接器（达芬奇 / Blender）
 
 - 路线：达芬奇选 Studio 版的原生外部脚本 API，与 Blender 共用同一个 MCP 服务；否决「GUI 截图+点击」与「免费版 Console 手动粘贴」两条路线
@@ -100,7 +98,6 @@
 - 开关口径：环境变量 DCC_ENABLE，默认 blender；装 Studio 并开启外部脚本后改为 blender,resolve
 - 架构口径：Blender 用 App 内插件 + 127.0.0.1:9879 HTTP 桥（令牌 X-Bridge-Token）；DSH 跑在容器，容器经 host.docker.internal 直连宿主端口，代码与令牌需 docker cp 进容器
 - 部署口径：MCP 条目写在容器 /root/.dsh/profiles/web/cordis.patch.yml，改完必须 docker restart dsh-linux 才生效
->>>>>>> e4c5de7 (notes: 记录 DCC 连接器（达芬奇 / Blender） 的决策)
 
 ## 2026-12-11 · macOS 无障碍操作（AX）+ 锁屏降级 + 任务连续性看门狗 + failover 激活
 
