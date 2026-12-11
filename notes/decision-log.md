@@ -101,3 +101,57 @@
 - 架构口径：Blender 用 App 内插件 + 127.0.0.1:9879 HTTP 桥（令牌 X-Bridge-Token）；DSH 跑在容器，容器经 host.docker.internal 直连宿主端口，代码与令牌需 docker cp 进容器
 - 部署口径：MCP 条目写在容器 /root/.dsh/profiles/web/cordis.patch.yml，改完必须 docker restart dsh-linux 才生效
 >>>>>>> e4c5de7 (notes: 记录 DCC 连接器（达芬奇 / Blender） 的决策)
+
+## 2026-12-11 · macOS 无障碍操作（AX）+ 锁屏降级 + 任务连续性看门狗 + failover 激活
+
+### 一、macOS 无障碍（AX）操作链路：不截图 / 不动鼠标 / 不前置窗口
+
+- 起因：原 `dsh-mac-computer-use` 走的是「CGWindowList 看窗口 + screencapture 截图 + OCR 定位 + CGEvent 投递」，其源码注释自陈"第三方二进制拿不到 AXWindow"。用户硬约束为不截图、不动真实鼠标、不前置窗口，属 AX 路线主场，故新建独立链路而非改造原插件。
+- 执行体 `~/.dsh/bin/dsh-ax`：Swift 单文件（`dsh-container/mac-ax/dsh-ax.swift`），`AXUIElement` + `CGEventPostToPid`。子命令 `trust / lockstate / probe / apps / windows / tree / find / action / setvalue / focus / type / key`。路径约定：窗口 `0`、`1`…，子节点 `0/3/1`，菜单栏根 `mb`，焦点根 `focused`；`--kind windows|menubar|focused`、`--depth`（默认 6）、`--max`（默认 800）。设计上绝不调用 `NSRunningApplication.activate()`，点击一律 `AXUIElementPerformAction(AXPress)`，键盘一律 `CGEvent.postToPid`。
+- 权限结论：`dsh-ax trust` 与 sidecar 派生的子进程均为 `trusted:true`，**无需手动加白**。
+- 实测（非锁屏）：便笺窗口树读取成功且未激活该应用；计算器在后台被 AXPress 按出 `79`，前台全程非计算器；后台 TextEdit 定向输入后回读 `AXValue` 正确，前台始终是抖音；AX 调用本身不产生鼠标事件（无操作时鼠标坐标也在变，系用户手动移动）。
+- sidecar 接入：`mac-sidecar/sidecar.js` 的 `ALLOW` 新增 `dsh-ax`，`AX_BIN` 按 `DSH_AX_BIN` → `~/.dsh/bin/dsh-ax` → `vendor/mac-ax/dsh-ax` 取第一个可执行。
+- 插件 `dsh-mac-ax`：`defineTool` + `ctx.tools.register`，12 个工具（apps / windows / tree / find / press / setvalue / type / key / lockstate / defer / pending / replay），全部经 sidecar `/run` 转 `dsh-ax`，输出转紧凑文本表格省 token。
+
+### 二、锁屏场景：不赌 AX 可用，改为排队 + 解锁重放
+
+- 执行体新增 `lockstate`（`CGSessionCopyCurrentDictionary` 读 `CGSSessionScreenIsLocked`）与 `probe`（逐项试 AXTitle / AXWindows / AXChildren / AXActionNames + 定向键盘投递，回报真实 `AXError` 码）。
+- sidecar 新增 `/ax-queue`：`append / list / replay / clear`，队列落 `~/.dsh/mac-sidecar/ax-queue.jsonl`（上限 200 条）；`replay` 在锁屏态直接返回 409，成功条目出队、失败条目留队列并回报原因，不静默丢失。
+- 插件新增 4 个工具：`mac_ax_lockstate` / `mac_ax_defer` / `mac_ax_pending` / `mac_ax_replay`。`argsJson` 用 JSON 数组字符串传参（`defineTool` 的数组类型校验未验证，字符串最稳）。
+- 宿主守护 `com.burkerly.dsh-lockwatch`（`mac-ax/lockwatch.js`，3 s 轮询）：解锁→锁定跑一次能力探针写 `~/.dsh/mac-ax/lock-probe.log`；锁定→解锁跑探针并自动 `/ax-queue/replay`。探针优先选 `windows>0` 的应用，否则 `AXWindows` 恒空测不出差异。
+- 边界（明确结论）：截图路线在锁屏下必然全黑，不可用；AX 在锁屏下是否被系统拒绝取决于 macOS 会话策略，属系统边界，工具层绕不过去——因此设计目标是"不丢动作 + 非 GUI 工作不受影响"，而非承诺锁屏也能点。实测数据待用户锁屏一次后由探针自动落盘。
+
+### 三、任务连续性看门狗（宿主级）
+
+- 体检发现的关键事实：宿主机 **8 GB 物理内存，swap 已用 7.5/8 GB**，压缩内存约 2.8 GB，`memory_pressure` 空闲 23–28%——这是当前最硬的中断诱因，非代码问题。
+- 容器侧：`restart=unless-stopped`，`RestartCount=0`、`OOMKilled=false`，容器内存 399 MB / 3.825 GiB，Node 主进程单进程 pid 1。
+- 原 `dsh-container/watchdog/dsh-watchdog.sh` 骨架只纳管 router / sidecar / scheduler / autopilot，**漏掉容器与 DSH 本体**，即 DSH 假活时不会被处理。重写为 `dsh-container/keepalive/dsh-keepalive.sh` + launchd `com.burkerly.dsh-keepalive`（StartInterval 60 s）：
+  - Docker 守护无响应 → 先重试 3 次（2 s 间隔），仍失败则记"可疑"，**连续 3 轮**才升级为 critical 并 `open -a Docker`；
+  - 容器未运行 → `docker start`，等 20 s 复探；
+  - 容器在跑但 DSH 本体无响应 → 连续 2 次才 `docker restart`，**每小时上限 3 次**后熔断；
+  - sidecar / scheduler / autopilot 失败 2 次 → `launchctl kickstart -k`（不与 KeepAlive 形成双启）；router 无 launchd 托管 → 先杀假活残留再 `nohup` 拉起；
+  - 资源告警 SWAP≥85% / 磁盘≤10 G 记 warn，≥95% / ≤5 G 记 critical，**30 分钟节流**避免刷屏。
+  - 产物：`~/.dsh/keepalive/{keepalive.log,events.jsonl,status.json}`；开关 `~/.dsh/keepalive/pause`、`off.<service>`；`--check` 只体检不动作。
+- 探活口径修正：宿主 `https://127.0.0.1:3000/` 返回 401 即视为存活。此前用明文 `http://127.0.0.1:3000` 探到 000 属**误判**——容器 3001 是 TLS+HTTP/2 代理（`dsh-web-proxy-h2.js`，为解决浏览器 6 连接上限导致 SSE 占满后"点了没反应"），明文 curl 必然打不通，不是故障。
+
+### 四、模型 failover 插件此前"装了没开"
+
+- 现象：`dsh-model-failover` 在 `package.json` dependencies 里、`node_modules` 软链也在，但 `cordis.patch.yml` 中 **grep `failover` 命中 0**，即从未 insert，重启日志也无 apply。属历史 recreate 后补丁条目丢失。
+- 处置：按插件自带 `cordis.patch.yml` 的 `id: model-failover` / `name: 'dsh-model-failover'` 追加 insert 块，备份 `cordis.patch.yml.bak-keepalive-*`。重启后确认 `[dsh-model-failover] apply 被调用，maxSwitches=4`。
+- 结论复用：**判断插件是否真生效只能看 apply 日志 / 工具注册日志，不能看 package.json 或软链**；`dsh-plugin-control-order.json`、`dsh-plugin-control-clean.json` 均无读取方，改了无效。
+
+### 五、踩坑（可复用）
+
+- `defineTool` 的 `parameters` 里写 `required: false` 会让整条插件**静默不激活**（`JsonSchemaError: parameters.kind.required must be true when present`），必须省略；且注册到中途才抛错，前面工具已打印 registered，极易误判成功 → 用 stub ctx 跑 `apply()` 才可靠。
+- 日志偶有不落 `docker logs`，用落地标记文件（如 `/tmp/dsh-mac-ax.loaded`）做确定性判断。
+- bash 里 `$code，`（变量后紧跟中文全角标点）会被解析成变量名 `code，`，`set -u` 下直接 `unbound variable` 整脚本崩；一律写 `${code}`。本轮 5 处。
+- `docker info` 在容器重启 / 镜像操作的 10–30 s 内会超时；单轮失败不能判定 daemon 已死，否则看门狗会误拉 Docker.app。
+- `/opt/local-plugins` 属镜像可写层，`docker compose up -d`（recreate）会清掉后加的 link 插件源码，需从 `dsh-container/plugins/local-plugins/` 重放。
+
+### 六、遗留
+
+- ① 内存：8 GB 物理 vs Docker VM 3.825 GiB，容器实占 0.4 GB，swap 长期 90%+；建议把 VM 内存降到 3 GB 或减少宿主常驻 GUI 应用，待用户拍板。
+- ② 合盖休眠：`caffeinate` 挡不住合盖，需接电源并 `sudo pmset -a disablesleep 1`，属系统电源策略，待用户同意。
+- ③ 会话级断点续跑：`~/.dsh/resume-session.mjs` 为 0 字节空文件，与看门狗是两件事，尚未实现。
+- ④ 锁屏下 AX 实际可用度：等用户锁屏一次，`~/.dsh/mac-ax/lock-probe.log` 出数据后回填本条目。
+- ⑤ `com.burkerly.dsh-tray-monitor` 处于 not running（last exit 0），未影响任务，未处理。

@@ -1,13 +1,18 @@
 # DSH 容器保活与会话恢复机制
 
-> 更新时间：2026-12-05。容器 `dsh-linux`。**当前后台自动拉起已默认关闭：只有手动点「启动容器」才起，打开面板不会自动启动。**
+> 更新时间：2026-12-11。容器 `dsh-linux`。**当前状态：容器重启策略为 `unless-stopped`，另有一层宿主看门狗每分钟巡检；旧的"自动拉起已关闭"口径已失效。**
 
-## 当前行为（2026-12-05 起）
+## 当前行为（2026-12-11 起）
 
-- 后台保活守护默认不拉起容器：`keepalive.sh` 顶部 `AUTO_START=false`，脚本直接退出；launchd 代理已 `bootout`，plist 已移出 `~/Library/LaunchAgents/` 归档。
-- 容器停止后保持停止状态，不会被任何后台任务自动重启；启动只能走外壳面板按钮 / 菜单 / 离线页「启动容器」，或手动 `docker start dsh-linux`。
-- 容器重启策略为 `no`，Docker Desktop 自身也不会开机拉起。
-- 会话恢复脚本 `/root/.dsh/resume-session.mjs` 仍保留，但只有守护主动触发时才会跑；停用后不会自动给中断会话发「继续推进」。
+- 容器重启策略：`unless-stopped`（2026-12-05 决策保留），即崩溃 / 退出后由 Docker 自动拉起，Docker Desktop 开机也会按策略起容器；手动 `docker stop` 后保持停止。
+- 叠加宿主看门狗 `com.burkerly.dsh-keepalive`（launchd，`StartInterval=60`），脚本 `dsh-container/keepalive/dsh-keepalive.sh`，负责"假活"这一类 Docker 自己发现不了的情况：
+  - Docker daemon 无响应 → 重试 3 次仍失败记"可疑"，**连续 3 轮**才升级 critical 并 `open -a Docker`；
+  - 容器未运行 → `docker start`，等 20 s 复探；
+  - 容器在跑但 DSH 本体无响应 → 连续 2 次才 `docker restart`，**每小时上限 3 次**后熔断；
+  - sidecar / scheduler / autopilot 失败 2 次 → `launchctl kickstart -k`；router 无 launchd 托管 → 杀假活残留后 `nohup` 拉起；
+  - 资源告警：swap ≥85% / 磁盘 ≤10 G 记 warn，≥95% / ≤5 G 记 critical，30 分钟节流。
+- 探活口径：宿主 `https://127.0.0.1:3000/` 返回 401 视为存活。**必须用 https**——容器 3001 是 TLS+HTTP/2 代理（`dsh-web-proxy-h2.js`，解决浏览器 6 连接上限导致 SSE 占满后"点了没反应"），明文 http 一定探到 000，那是误判不是故障。
+- 会话恢复脚本 `/root/.dsh/resume-session.mjs` 仍是 0 字节空文件，**没有会话级断点续跑**；看门狗只保证容器与服务活着，不负责把中断的对话接上。
 
 ## 历史规则（恢复崩溃自愈时参考）
 
@@ -24,42 +29,45 @@
 
 | 路径 | 作用 |
 |---|---|
-| `~/Doubao/chats/2026-11-06/new-chat-3/dsh-container/keepalive/` | 守护脚本源码目录 |
-| `keepalive.sh` | 守护主体；顶部 `AUTO_START` 总开关，默认 `false` 空转退出 |
-| `keepalive.sh.bak-autostart-20261205` | 停用前备份 |
-| `com.burkerly.dsh-container-keepalive.plist.disabled` | 已归档的 launchd plist（原安装副本） |
-| `~/.dsh-container/stopped.flag` | 主动停止标记（存在即不拉起，恢复自愈后生效） |
-| `~/.dsh-container/keepalive.pause` | 总暂停开关（存在则守护直接退出） |
-| `~/.dsh-container/secrets.json` | 停止密码哈希（仅本地，不进仓库） |
-| `/tmp/dsh-container-keepalive.log` | 守护动作日志 |
-| 容器内 `/root/.dsh/resume-session.mjs` | 会话恢复脚本 |
+| `~/Doubao/chats/2026-11-06/new-chat-3/dsh-container/keepalive/dsh-keepalive.sh` | **当前生效的看门狗主体**（`--check` 只体检不动作） |
+| `~/Library/LaunchAgents/com.burkerly.dsh-keepalive.plist` | 看门狗 launchd 安装副本（60 s 一轮，RunAtLoad） |
+| `~/.dsh/keepalive/keepalive.log` | 文本日志 |
+| `~/.dsh/keepalive/events.jsonl` | 结构化事件流（warn / critical / info） |
+| `~/.dsh/keepalive/status.json` | 最近一次体检快照 |
+| `~/.dsh/keepalive/pause` | 全局暂停开关（存在即跳过） |
+| `~/.dsh/keepalive/off.<service>` | 单服务停管开关 |
+| `~/…/dsh-container/keepalive/keepalive.sh` | 旧守护脚本（`AUTO_START=false` 空转，已停用，仅留档） |
+| `com.burkerly.dsh-container-keepalive.plist.disabled` | 旧 launchd plist（已归档） |
+| `~/.dsh-container/stopped.flag` | 主动停止标记（旧机制，当前未启用） |
+| `/tmp/dsh-container-keepalive.log` | 旧守护日志 |
 
 ## 常用命令
 
 ```bash
-# 查看当前是否还有保活调度（应为空）
-launchctl list | grep dsh-container-keepalive
+# 体检（不动作），一眼看全部服务状态
+bash ~/Doubao/chats/2026-11-06/new-chat-3/dsh-container/keepalive/dsh-keepalive.sh --check
 
-# 手动启动 / 停止容器（外壳按钮走的就是 docker start / docker stop -t 30）
-~/.docker/bin/docker start dsh-linux
-~/.docker/bin/docker stop -t 30 dsh-linux
+# 看事件流
+tail -f ~/.dsh/keepalive/events.jsonl
 
-# 恢复后台崩溃自愈（两步）：
-# 1) 改 keepalive.sh 顶部 AUTO_START 为 true，或运行时带环境变量；
-# 2) 把归档 plist 装回 LaunchAgents 并 bootstrap：
-cp keepalive/com.burkerly.dsh-container-keepalive.plist.disabled \
-   ~/Library/LaunchAgents/com.burkerly.dsh-container-keepalive.plist
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.burkerly.dsh-container-keepalive.plist
+# 看门狗调度是否在
+launchctl print gui/$(id -u)/com.burkerly.dsh-keepalive | grep -E "state|runs"
 
-# 密码确认停止（恢复自愈后：主动停止，守护不再拉起）
-bash keepalive/stop-with-password.sh
+# 暂停 / 恢复
+touch ~/.dsh/keepalive/pause && rm ~/.dsh/keepalive/pause
 
-# 重置停止密码
-bash keepalive/init-password.sh
+# 手动启动 / 停止容器
+docker start dsh-linux
+docker stop -t 30 dsh-linux
+
+# 改重启策略（如需"手动停就保持停 + 开机不自启"）
+docker update --restart=no dsh-linux
 ```
 
 ## 已知边界
 
-- 官方桌面 App 为闭源二进制，面板「关闭容器」按钮的点击事件外部挂钩不到；外壳 `stopContainer()` 目前只 `docker stop -t 30`，不落 `stopped.flag`。恢复自愈后，走外壳/面板停止仍会被当成意外退出重新拉起；如需面板关闭也不拉起，需在停止路径同步写一份 `stopped.flag`（源码在 `mac-app/main.swift`，需重新打包生效）。
-- 就绪探测走 `docker exec` 进容器内 `curl 127.0.0.1:3000`，不依赖宿主端口映射链路。
+- 看门狗只能救"进程 / 端口 / HTTP 层"的故障。**宿主机内存是当前最大短板**：8 GB 物理、swap 长期 90%+、Docker VM 占 3.825 GiB 而容器实占仅约 0.4 GB，降到 3 GiB 有余量；内存挤爆导致的卡顿与超时，看门狗只能记录不能根治。
+- 合盖会休眠，`caffeinate` 挡不住；要合盖继续跑需接电源并 `sudo pmset -a disablesleep 1`（属系统电源策略，需用户确认）。
+- 面板「关闭容器」按钮走外壳 `stopContainer()`，只 `docker stop -t 30`、不写 `stopped.flag`；在 `unless-stopped` 策略下属于"手动停止"，不会被自动拉起，行为符合预期。
+- 就绪探测优先走宿主 `https://127.0.0.1:3000`；需要绕过端口映射时用 `docker exec … curl 127.0.0.1:3000`。
 - 口令 / 哈希只存本地 `secrets.json`，按仓库约定不写入本公开知识库。
