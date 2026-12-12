@@ -152,3 +152,15 @@
 - ③ 会话级断点续跑：`~/.dsh/resume-session.mjs` 为 0 字节空文件，与看门狗是两件事，尚未实现。
 - ④ 锁屏下 AX 实际可用度：等用户锁屏一次，`~/.dsh/mac-ax/lock-probe.log` 出数据后回填本条目。
 - ⑤ `com.burkerly.dsh-tray-monitor` 处于 not running（last exit 0），未影响任务，未处理。
+- 体检口径：以 profile web 的 dependencies 为准，剔除 @deepseek-ai 内核内部包与纯前端库，得到 55 个用户态插件；内核服务库不算"插件"，不进功能手册。
+- 修复结论：唯一真正未激活的是 dsh-integrated-hub——本地源码/市场/npm 均无此包，属历史残留登记；已在 cordis.patch.yml 置 disabled:true 并删失效软链，重启后无 did-not-activate / ERR_MODULE 告警。其余 link 软链与 npm 包均可解析。
+- 手册口径：只写每个插件的功能与用法/入口（对话工具 / 面板入口 / 后台自动三类），不展开 JSON、配置字段与源码结构；含按场景找插件的速查表。
+- 已禁用内置项：Electron 浏览器实现（容器无 Electron，统一走 inner-browser-use）、全提示词标题插件、语音转写内置项；均缺 provider/配置，避免启动冲突。
+
+## 2026-12-12 19:05 · 读库必须在回答开头标注「已阅读知识库」
+
+- 口径：任何 AI 只要读过本库任意一篇正文（`docs/`、`projects/`、`notes/`、`design/` 下任一 `.md`），回答的第一行先写「已阅读知识库」，另起一行再写正文
+- 不算读库：只看目录/文件清单、只看 `llms.txt` 索引、或取了文件却没引用其中内容 —— 这些不标注
+- 落点：写入 `README.md` 的「读库约定」小节与 `llms.txt` 头部，两处口径一致，避免只读索引的模型漏掉
+- 格式：必须独立成行、写在最前面，不放末尾、不缩写
+- 顺带说明：`notes/decision-log.md` 的冲突标记已由 `cbda7cc` 清理，本条只做追加，不再动历史条目
