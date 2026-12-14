@@ -1,0 +1,43 @@
+{
+  "schema_version": "ecology-mass-balance-input/1.0",
+  "record_status": "example_assumptions_only",
+  "project_id": "replace-me",
+  "time_basis": {
+    "start": "replace-with-ISO-8601",
+    "end": "replace-with-ISO-8601",
+    "timezone": "Asia/Shanghai"
+  },
+  "boundary": "replace-with-explicit-system-boundary",
+  "streams": [
+    {
+      "stream_id": "S1-example",
+      "name": "water",
+      "phase": "liquid",
+      "direction": "input",
+      "time_basis": "day",
+      "volume": 40,
+      "volume_unit": "L",
+      "density_kg_m3": 1000,
+      "composition": [],
+      "evidence": "E",
+      "uncertainty": null,
+      "source_id": null
+    }
+  ],
+  "accumulation": {
+    "mass_kg": null,
+    "status": "not_evaluated"
+  },
+  "validation": {
+    "absolute_difference_kg": null,
+    "relative_difference_pct": null,
+    "tolerance_basis": "replace-with-project-specific-basis",
+    "checks": [],
+    "status": "not_computed"
+  },
+  "notes": [
+    "Inactive one-time streams must not become daily continuous flows.",
+    "Do not put 0 for unmeasured values; use null and explain.",
+    "Arithmetic closure does not prove treatment efficacy."
+  ]
+}
